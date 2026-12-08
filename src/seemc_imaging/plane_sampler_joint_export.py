@@ -118,14 +118,8 @@ def save_case_v2(path, **kwargs):
     np.savez_compressed(path,**case_payload_v2(**kwargs)); return path
 
 
-def write_joint_angle_samplers(case_paths, output_dir, material=None):
-    """Aggregate v2 per-energy cases into RFA-ready BSE/SE joint NPZ files.
-
-    ``material`` names the output files (``SEJointFromPlaneSampler_<material>.npz``).
-    Default: the material recorded in the case metadata; the historical
-    ``uncoatedCuFPA`` suffix is used only if neither is available.
-    rfa_model finds the files by the ``SEJointFromPlaneSampler*`` prefix, so
-    the suffix is cosmetic but should not say Cu for a Si library."""
+def write_joint_angle_samplers(case_paths, output_dir):
+    """Aggregate v2 per-energy cases into RFA-ready BSE/SE joint NPZ files."""
     output_dir=Path(output_dir); output_dir.mkdir(parents=True,exist_ok=True)
     accum={k:{'Einc':[],'Eout':[],'theta':[],'phi':[],'mb':[],'mt':[],'ms':[]} for k in ('SE','BSE')}
     for p in sorted(map(Path,case_paths)):
@@ -139,16 +133,9 @@ def write_joint_angle_samplers(case_paths, output_dir, material=None):
                 a['Einc'].append(np.full(n,Ei)); a['Eout'].append(z[f'{prefix}_energy_ev'])
                 a['theta'].append(z[f'{prefix}_theta_deg']); a['phi'].append(z[f'{prefix}_phi_deg'])
                 a['mb'].append(z[f'{prefix}_mu_beam_back']); a['mt'].append(z[f'{prefix}_mu_toward_normal']); a['ms'].append(z[f'{prefix}_mu_side'])
-    if material is None:
-        for p in sorted(map(Path,case_paths)):
-            with np.load(p,allow_pickle=False) as z:
-                if 'metadata_json' in z.files:
-                    material=json.loads(str(z['metadata_json'])).get('material')
-            break
-    tag=str(material) if material else 'uncoatedCuFPA'
     names={
-      'SE':f'SEJointFromPlaneSampler_{tag}.npz',
-      'BSE':f'BSEJointFromPlaneSampler_{tag}.npz'}
+      'SE':'SEJointFromPlaneSampler_uncoatedCuFPA.npz',
+      'BSE':'BSEJointFromPlaneSampler_uncoatedCuFPA.npz'}
     result={}
     for kind,a in accum.items():
         cat=lambda k: np.concatenate(a[k]) if a[k] else np.empty(0)
