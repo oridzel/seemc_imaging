@@ -21,16 +21,13 @@ named converter in `Sample` and never touches `material_data` directly.
             electron is inside the solid.  It equals T' in Shinotsuka et al.,
             Surf. Interface Anal. 47 (2015) 871, Eq. (2).
 
-    T       For a metal, E_s - E_F (Fermi-level referenced).  For a
-            semiconductor/insulator, the FPA input T is E_s itself and the
-            kinematic energy is T' = E_s - E_g (Shinotsuka Eq. 7).
+    T       = E_s - E_F, measured from the FERMI LEVEL.  This is the abscissa
+            of the standard IMFP tables (Shinotsuka Table 2: "electron kinetic
+            energy T with respect to the Fermi level").
 
-    E_CB    = E_s - (E_v + E_g), measured from the CONDUCTION-BAND MINIMUM.
-            This is used only for a nonconductor's promoted secondary.
-
-    E_vac   = E_s - U_i, the kinetic energy in vacuum.  For a metal,
-            U_i = E_F + phi.  For a nonconductor,
-            U_i = E_v + E_g + chi, where chi is the electron affinity.
+    E_vac   = E_s - U_i  with  U_i = E_F + phi,  the kinetic energy the
+            electron would have in vacuum.  Used for emission, NOT for table
+            lookups.
 
     NOTE ON THE ELASTIC TABLES.  It is tempting to assume ELSEPA is fed a
     vacuum kinetic energy.  For the solid-state (muffin-tin) optical model it
@@ -59,16 +56,10 @@ Which reference each DB table uses is declared once, in `MCConfig`:
                        convention described above)
                        or 'vacuum' (legacy comparison only)
 
-KINEMATIC INVARIANTS (Shinotsuka Eq. 7-8) -- asserted, not assumed:
+KINEMATIC INVARIANTS (Shinotsuka Eq. 2-3) -- these are asserted, not assumed:
 
-    metal:        omega_max = E_s - E_F; q uses E_s
-    nonconductor: E_g <= omega <= E_s - E_g - E_v;
-                  q uses T' = E_s - E_g
-
-For a nonconductor the inelastic rate is therefore zero below
-E_s = E_v + 2 E_g.  If the initial valence state is epsilon_v above the
-valence-band bottom, the promoted electron has
-E_CB = epsilon_v + omega - E_v - E_g.
+    omega_max = T' - E_F = E_s - E_F        (maximum energy loss)
+    q_bounds  are evaluated at T' = E_s     (NOT at E_s - E_F)
 
 The relativistic momenta used for the q-bounds are also used for the
 projectile deflection, so the sampled q is guaranteed to lie in
@@ -227,12 +218,15 @@ class MCConfig:
     # None means: use material_data['work_function'] exactly as before.
     work_function_ev: Optional[float] = None
 
-    # Optional nonconductor surface-barrier override.  For a semiconductor or
-    # insulator the barrier above the conduction-band minimum is the electron
-    # affinity chi, not a metal work function.  None means: read
-    # material_data['electron_affinity']; legacy databases may supply the same
-    # number under 'work_function'.
-    electron_affinity_ev: Optional[float] = None
+    # Band-gap kinematics for non-metals (is_metal False).  An electron in the
+    # conduction band can only lose energy down to the conduction-band minimum
+    # E_CBM = E_vb + E_gap (VB-bottom reference), and the smallest excitation is
+    # E_gap, so:   omega_max = E_s - E_CBM   and no inelastic channel for
+    # E_s < E_CBM + E_gap.  The tabulated inelastic rate is scaled by the
+    # fraction of the DIIMFP below that omega_max, so the realised rate stays
+    # consistent with the truncated loss spectrum.  False reproduces the
+    # previous behaviour (omega_max = E_s, full tabulated rate).
+    insulator_band_gap: bool = True
 
     # Apply the reciprocal vacuum->solid surface-barrier scattering to the
     # incident primary. Historically SEEMC refracted every primary into the
@@ -289,11 +283,6 @@ class MCConfig:
     # with the incident direction; isotropic is the standard choice
     # (Ding & Shimizu).  'momentum' reuses the binary-encounter construction.
     plasmon_se_direction: str = "isotropic"
-    # The valence-band target model fixes the promoted electron's energy but
-    # does not supply a crystal-momentum-resolved angular distribution.
-    # Isotropic is therefore the conservative default for nonconductors;
-    # 'momentum' aligns it with the sampled transfer q as a comparison model.
-    semiconductor_se_direction: str = "isotropic"
 
     # --- termination ---
     # An electron with E_s <= U_i can never escape through a step barrier and
@@ -329,11 +318,6 @@ class MCConfig:
             raise ValueError(f"bad se_direction_model: {self.se_direction_model}")
         if self.plasmon_se_direction not in ("momentum", "isotropic"):
             raise ValueError(f"bad plasmon_se_direction: {self.plasmon_se_direction}")
-        if self.semiconductor_se_direction not in ("momentum", "isotropic"):
-            raise ValueError(
-                "bad semiconductor_se_direction: "
-                f"{self.semiconductor_se_direction}"
-            )
         if self.barrier_model == "quantum":
             self.barrier_model = "abrupt"        # backwards-compatible synonym
         _alias = {"quantum": "abrupt", "sigmoid": "expqm", "jmonsel": "expqm"}
@@ -351,13 +335,6 @@ class MCConfig:
                     or self.work_function_ev <= 0.0):
                 raise ValueError(
                     "work_function_ev must be a finite positive value in eV"
-                )
-        if self.electron_affinity_ev is not None:
-            self.electron_affinity_ev = float(self.electron_affinity_ev)
-            if (not math.isfinite(self.electron_affinity_ev)
-                    or self.electron_affinity_ev < 0.0):
-                raise ValueError(
-                    "electron_affinity_ev must be finite and non-negative"
                 )
         if self.se_channel_rule not in ("mao", "table"):
             raise ValueError(f"bad se_channel_rule: {self.se_channel_rule}")
@@ -639,12 +616,6 @@ class Diagnostics(dict):
         "inelastic_events",
         "elastic_events",
         "surface_encounters",
-        "surface_transmissions_to_vacuum",
-        "vacuum_flights",
-        "vacuum_surface_hits",
-        "vacuum_reentries",
-        "vacuum_barrier_reflections",
-        "final_escapes",
         "escapes",
         "internal_reflections",
         "incoming_barrier_encounters",
@@ -717,57 +688,26 @@ class Sample:
         self.Emax = float(self.Egrid[-1])
 
         self.e_fermi = float(md.get("e_fermi", 0.0))
-        self.e_vb = float(md.get(
-            "e_vb", md.get("width_of_the_valence_band", 0.0)
-        ))
-        self.band_gap = float(md.get("band_gap", md.get("e_gap", 0.0)))
-        self.e_cbm = self.e_vb + self.band_gap
-
         self.work_function_db = float(md.get("work_function", 0.0))
-        if self.is_metal:
-            self.work_function = float(
-                self.cfg.work_function_ev
-                if self.cfg.work_function_ev is not None
-                else self.work_function_db
+        self.work_function = float(
+            self.cfg.work_function_ev
+            if self.cfg.work_function_ev is not None
+            else self.work_function_db
+        )
+        self.Ui = self.e_fermi + self.work_function     # VB bottom -> vacuum level
+        # Valence-band width (VB bottom -> VB top).  optlib databases store it
+        # as 'width_of_the_valence_band'; the old lookup of 'e_vb' alone
+        # returned 0 for them, which put every plasmon-decay secondary at the
+        # VB bottom (E_SE = omega) -- for Si just BELOW the escape barrier.
+        self.e_vb = float(md.get("e_vb", md.get("width_of_the_valence_band", 0.0)))
+        self.e_gap = float(md.get("e_gap", 0.0))
+        self.e_cbm = self.e_vb + self.e_gap          # conduction-band minimum, VB-bottom ref.
+        if not self.is_metal and self.e_vb <= 0.0:
+            raise ValueError(
+                f"{md['name']}: non-metal without a valence-band width "
+                "('e_vb' or 'width_of_the_valence_band'); plasmon-decay "
+                "secondaries would all start at the VB bottom"
             )
-            self.electron_affinity = 0.0
-            self.surface_barrier = self.work_function
-            self.Ui = self.e_fermi + self.work_function
-        else:
-            if self.e_vb <= 0.0 or self.band_gap <= 0.0:
-                raise ValueError(
-                    "A nonconductor database must define positive e_vb "
-                    "(or width_of_the_valence_band) and band_gap (or e_gap)"
-                )
-            affinity_db = md.get(
-                "electron_affinity", md.get("affinity", md.get("work_function"))
-            )
-            if affinity_db is None:
-                raise ValueError(
-                    "A nonconductor database must define electron_affinity; "
-                    "legacy databases may store the same barrier as work_function"
-                )
-            self.electron_affinity_db = float(affinity_db)
-            # work_function_ev remains a backwards-compatible override for old
-            # command lines, but the explicitly named affinity option wins.
-            affinity_override = (
-                self.cfg.electron_affinity_ev
-                if self.cfg.electron_affinity_ev is not None
-                else self.cfg.work_function_ev
-            )
-            self.electron_affinity = float(
-                affinity_override
-                if affinity_override is not None
-                else self.electron_affinity_db
-            )
-            if (not math.isfinite(self.electron_affinity)
-                    or self.electron_affinity < 0.0):
-                raise ValueError("electron_affinity must be finite and non-negative")
-            # Compatibility alias; do not interpret it as a semiconductor work
-            # function.  The physical escape barrier is chi above the CBM.
-            self.work_function = self.electron_affinity
-            self.surface_barrier = self.electron_affinity
-            self.Ui = self.e_cbm + self.electron_affinity
 
         # Fermi energy used ONLY by the binary-encounter SE kinematics.  Kept
         # separate from self.e_fermi (which sets omega_max and the barrier)
@@ -877,21 +817,8 @@ class Sample:
                 f"required at E = {self.Emax:.4g} eV. Check q_unit."
             )
 
-        if self.is_metal:
-            lines.append(
-                f"  metal: E_F = {self.e_fermi:.3f} eV, "
-                f"phi = {self.work_function:.3f} eV, U_i = {self.Ui:.3f} eV"
-            )
-        else:
-            lines.append(
-                f"  nonconductor: E_v = {self.e_vb:.3f} eV, "
-                f"E_g = {self.band_gap:.3f} eV, E_CBM = {self.e_cbm:.3f} eV, "
-                f"chi = {self.electron_affinity:.3f} eV, U_i = {self.Ui:.3f} eV"
-            )
-            lines.append(
-                "  electronic threshold E_v + 2 E_g = "
-                f"{self.inelastic_threshold:.3f} eV (VB-bottom reference)"
-            )
+        lines.append(f"  E_F = {self.e_fermi:.3f} eV, phi = {self.work_function:.3f} eV, "
+                     f"U_i = {self.Ui:.3f} eV")
         lines.append(f"  IMFP tabulated vs '{self.cfg.imfp_energy_ref}', "
                      f"EMFP vs '{self.cfg.emfp_energy_ref}'")
         return "\n".join(lines)
@@ -904,10 +831,6 @@ class Sample:
 
     def E_vacuum_ref(self, E_s):
         return E_s - self.Ui
-
-    def E_conduction_ref(self, E_s):
-        """Energy above the CBM (meaningful only for a nonconductor)."""
-        return E_s - self.e_cbm
 
     def _imfp_abscissa(self, E_s):
         return E_s if self.cfg.imfp_energy_ref == "vb_bottom" else self.E_fermi_ref(E_s)
@@ -976,31 +899,45 @@ class Sample:
             inv_e = float(np.interp(self._clip_E(self._emfp_abscissa(Ec)),
                                     self.Egrid, self.inv_emfp_table)
                           ) * self.elastic_sigma_scale(E_s)
-        if E_s <= self.inelastic_threshold:
-            inv_i = 0.0
+        if self.is_metal and E_s <= self.e_fermi:
+            inv_i = 0.0            # no inelastic channel below E_F
+        elif (not self.is_metal and self.cfg.insulator_band_gap
+              and E_s <= self.e_cbm + self.e_gap):
+            inv_i = 0.0            # no allowed loss: final state would be in the gap
         else:
             inv_i = float(np.interp(self._clip_E(self._imfp_abscissa(E_s)),
                                     self.Egrid, self.inv_imfp_table))
+            if not self.is_metal and self.cfg.insulator_band_gap:
+                inv_i *= self.allowed_loss_fraction(E_s)
         return inv_e, inv_i
 
-    @property
-    def inelastic_threshold(self):
-        """Lowest E_s at which the electronic loss domain is non-empty."""
-        return self.e_fermi if self.is_metal else self.e_vb + 2.0 * self.band_gap
-
-    def omega_min(self, E_s=None):
-        """Lower electronic-loss limit in eV."""
-        return 0.0 if self.is_metal else self.band_gap
+    def allowed_loss_fraction(self, E_s):
+        """Fraction of the tabulated DIIMFP (both channels) at E_s lying below
+        omega_max(E_s).  Used to scale the inelastic rate for non-metals."""
+        i, t = _bin_and_fraction(self.Egrid, self._clip_E(self._imfp_abscissa(E_s)))
+        w_max = self.omega_max(E_s)
+        if w_max <= 0.0:
+            return 0.0
+        num = den = 0.0
+        for w_all, cdf_all in ((self._w_se, self._cdf_se), (self._w_pl, self._cdf_pl)):
+            for j, wt in ((i, 1.0 - t), (i + 1, t)):
+                if wt <= 0.0:
+                    continue
+                w, c = w_all[:, j], cdf_all[:, j]
+                tot = float(c[-1])
+                if not np.isfinite(tot) or tot <= 0.0:
+                    continue
+                num += wt * float(np.interp(w_max, w, c))
+                den += wt * tot
+        return num / den if den > 0.0 else 0.0
 
     def omega_max(self, E_s):
-        """Upper electronic-loss limit on the VB-bottom energy reference."""
+        """Shinotsuka Eq. (3): omega_max = T' - E_F for a metal."""
         if self.is_metal:
             return E_s - self.e_fermi
-        return E_s - self.band_gap - self.e_vb
-
-    def inelastic_kinetic_energy(self, E_s):
-        """T' used by the FPA q window (Shinotsuka Eq. 7-8)."""
-        return E_s if self.is_metal else E_s - self.band_gap
+        if self.cfg.insulator_band_gap:
+            return E_s - self.e_cbm
+        return E_s
 
     # ------------------------------------------------------------------
     # Elastic
@@ -1087,8 +1024,6 @@ class Sample:
         return self._w_pl, self._cdf_pl, self._has_pl
 
     def choose_channel(self, E_s, rng):
-        if E_s <= self.inelastic_threshold:
-            return None
         E = self._clip_E(self._imfp_abscissa(E_s))
         inv_pl = float(np.interp(E, self.Egrid, self.material_data["inv_imfp_pl"]))
         inv_se = float(np.interp(E, self.Egrid, self.material_data["inv_imfp_se"]))
@@ -1100,8 +1035,7 @@ class Sample:
     def sample_energy_loss(self, ch, E_s, rng, diag):
         """
         Draw omega from the channel DIIMFP, with the CDF truncated at
-        the physical [omega_min, omega_max] interval. Truncating BEFORE sampling
-        (rather than
+        omega_max = E_s - E_F.  Truncating BEFORE sampling (rather than
         sampling then rejecting) keeps the realised inelastic rate equal to
         1/imfp; the old code's post-hoc rejection quietly lengthened the
         effective IMFP and softened the stopping power.
@@ -1117,76 +1051,27 @@ class Sample:
         wgrid = w_all[:, j]
         cdf = cdf_all[:, j]
 
-        w_min = max(self.omega_min(E_s), float(wgrid[0]))
         w_max = min(self.omega_max(E_s), float(wgrid[-1]))
-        if w_max <= w_min:
+        if w_max <= float(wgrid[0]):
             diag["omega_cdf_empty"] += 1
             return None
 
-        c_min = float(np.interp(w_min, wgrid, cdf))
         c_max = float(np.interp(w_max, wgrid, cdf))
-        if (c_max <= c_min or not np.isfinite(c_min)
-                or not np.isfinite(c_max)):
+        if c_max <= 0.0 or not np.isfinite(c_max):
             diag["omega_cdf_empty"] += 1
             return None
 
-        omega = _invert_cdf(cdf, wgrid, c_min + rng.random() * (c_max - c_min))
-        omega = min(max(omega, w_min), w_max)
+        omega = _invert_cdf(cdf, wgrid, rng.random() * c_max)
+        omega = min(omega, w_max)
         return omega if omega > 0.0 else None
 
     # ------------------------------------------------------------------
     # Inelastic: q sampling from the channel-resolved ELF
     # ------------------------------------------------------------------
-    @staticmethod
-    def _require_strictly_increasing(values, key):
-        """Interpolation grids must be strictly increasing, not merely sorted.
-
-        SciPy reports a bare "x/y must be strictly increasing" from deep inside
-        the spline constructor, which does not say which table is at fault.
-        Name the key and the first offending pair instead.
-        """
-        values = np.asarray(values, dtype=float)
-        if values.ndim != 1 or values.size < 2:
-            raise ValueError(
-                f"material_data[{key!r}] must be a one-dimensional grid with "
-                f"at least two points; got shape {values.shape}"
-            )
-        if not np.all(np.isfinite(values)):
-            bad = int(np.argmax(~np.isfinite(values)))
-            raise ValueError(
-                f"material_data[{key!r}] is not finite at index {bad} "
-                f"(value {float(values[bad]):g})"
-            )
-        steps = np.diff(values)
-        if np.all(steps > 0.0):
-            return values
-        bad = int(np.argmax(steps <= 0.0))
-        n_flat = int(np.count_nonzero(steps == 0.0))
-        n_down = int(np.count_nonzero(steps < 0.0))
-        if n_down and not n_flat:
-            hint = ("the grid is not sorted ascending; sort it and apply the "
-                    "same permutation to the ELF columns/rows")
-        elif n_flat and not n_down:
-            hint = ("the grid contains repeated values, which usually means "
-                    "two tabulation segments were concatenated with an "
-                    "overlapping endpoint; drop the duplicates and the "
-                    "matching ELF columns/rows")
-        else:
-            hint = ("the grid is both unsorted and contains duplicates, which "
-                    "usually means segments were concatenated out of order")
-        raise ValueError(
-            f"material_data[{key!r}] must be strictly increasing: "
-            f"element {bad} = {float(values[bad]):.10g} is followed by "
-            f"{float(values[bad + 1]):.10g} ({n_flat} repeated and {n_down} "
-            f"decreasing steps out of {steps.size}). {hint.capitalize()}. "
-            "Run examples/check_material_database.py for a full report."
-        )
-
     def _build_elf_channel_splines(self):
         md = self.material_data
-        omega_raw = self._require_strictly_increasing(md["omega"], "omega")
-        omega_h = omega_raw / H2EV
-        q_raw = self._require_strictly_increasing(md["q"], "q")
+        omega_h = np.asarray(md["omega"], float) / H2EV
+        q_raw = np.asarray(md["q"], float)
         # ONE declared unit for the whole module (the old code read this key as
         # A^-1 in elf_spline() and as a0^-1 in elf_channel_splines()).
         q_a0inv = q_raw if self.cfg.q_unit == "a0^-1" else q_raw * A0_ANG
@@ -1233,13 +1118,13 @@ class Sample:
         """
         Relativistic momentum-transfer bounds in log(q / a0^-1).
 
-        For a metal Shinotsuka uses T' = E_s. For a nonconductor Eq. (7)-(8)
-        uses T' = E_s - E_g. The returned momenta are the same ones used for
-        the projectile deflection.
+        Shinotsuka Eq. (2): the bounds are evaluated at T' = E_s, the
+        VB-bottom-referenced energy -- NOT at E_s - E_F.  Using E_s - E_F
+        here (as the previous version did) narrows the q window and biases
+        every inelastic deflection angle.
         """
-        t_prime = self.inelastic_kinetic_energy(E_s)
-        k = _k_rel_au(t_prime)
-        kp = _k_rel_au(max(t_prime - omega, 0.0))
+        k = _k_rel_au(E_s)
+        kp = _k_rel_au(max(E_s - omega, 0.0))
         q_minus = abs(k - kp)
         q_plus = k + kp
         if q_minus <= 0.0 or q_plus <= q_minus:
@@ -1349,39 +1234,6 @@ class Sample:
             if rng.random() * f_max <= math.sqrt(e * (e + omega)):
                 return e
         return 0.5 * e_ref
-
-    def sample_semiconductor_target_energy(self, omega, rng):
-        """Draw the occupied valence state promoted by an electronic loss.
-
-        The returned ``epsilon_v`` is measured upward from the valence-band
-        bottom.  Requiring ``epsilon_v + omega >= E_CBM`` is equivalent to
-
-            E_sec,CB = omega - E_g - (E_v - epsilon_v) >= 0.
-
-        Within the allowed interval the same free-electron joint-DOS weight
-        used by the earlier plasmon-decay model is retained.  This changes the
-        reference and support without inventing an independent CBM input.
-        """
-        if self.is_metal:
-            raise RuntimeError(
-                "sample_semiconductor_target_energy called for a metal"
-            )
-        lower = max(0.0, self.e_cbm - float(omega))
-        upper = self.e_vb
-        if lower > upper:
-            return None
-
-        def weight(epsilon_v):
-            return math.sqrt(max(epsilon_v * (epsilon_v + omega), 0.0))
-
-        f_max = weight(upper)
-        if f_max <= 0.0:
-            return upper
-        for _ in range(200):
-            epsilon_v = lower + rng.random() * (upper - lower)
-            if rng.random() * f_max <= weight(epsilon_v):
-                return epsilon_v
-        return 0.5 * (lower + upper)
 
 
 # --------------------------------------------------------------------------
@@ -1757,10 +1609,7 @@ class _HistoryRecorder:
             record.first_surface_return_kind = event.kind
 
     def record_surface(self, electron, escaped, energy_before, direction_before):
-        # A successful solid->vacuum barrier crossing is only a *local* surface
-        # exit.  In a structured specimen the electron may hit another feature
-        # and re-enter, so do not call it a final emission here.
-        kind = "surface_exit" if escaped else "surface_reflection"
+        kind = "emission" if escaped else "surface_reflection"
         hit = electron.last_surface_hit
         event = self._event(
             electron_id=electron.electron_id,
@@ -1772,7 +1621,7 @@ class _HistoryRecorder:
             direction_after=_vec3(electron.uvw),
             time_fs=float(electron.time_fs),
             step_length=float(electron.last_step_length),
-            outcome="transmitted_to_vacuum" if escaped else "reflected",
+            outcome="escaped" if escaped else "reflected",
             surface_id=None if hit is None else hit.surface_id,
             surface_normal=None if hit is None else _vec3(hit.normal),
             region_from=None if hit is None else hit.region_from,
@@ -1783,41 +1632,6 @@ class _HistoryRecorder:
         record.surface_encounters += 1
         if not escaped:
             record.internal_reflections += 1
-        self._observe(record, electron.xyz)
-        return event.event_id
-
-    def record_vacuum_surface(self, electron, transmitted, energy_before,
-                              direction_before, entry):
-        """Record a vacuum->solid encounter without declaring final emission."""
-        hit = electron.last_surface_hit
-        outward = None if hit is None else tuple(-value for value in hit.normal)
-        event = self._event(
-            electron_id=electron.electron_id,
-            kind=("surface_reentry" if transmitted
-                  else "surface_entry_reflection"),
-            position=_vec3(electron.xyz),
-            energy_before=float(energy_before),
-            energy_after=float(electron.energy),
-            direction_before=_vec3(direction_before),
-            direction_after=_vec3(electron.uvw),
-            time_fs=float(electron.time_fs),
-            step_length=float(electron.last_step_length),
-            outcome=("transmitted_to_solid" if transmitted
-                     else "reflected_to_vacuum"),
-            surface_id=None if hit is None else hit.surface_id,
-            surface_normal=None if outward is None else _vec3(outward),
-            region_from=None if hit is None else hit.region_from,
-            region_to=(None if hit is None else
-                       (hit.region_to if transmitted else hit.region_from)),
-            primitive_id=None if hit is None else hit.primitive_id,
-            metadata={
-                "transmission_probability": float(entry["T"]),
-                "reflection_probability": float(entry["R"]),
-                "E_perp_vac_eV": float(entry["E_perp_vac"]),
-            },
-        )
-        record = self._record_for(electron.electron_id)
-        record.surface_encounters += 1
         self._observe(record, electron.xyz)
         return event.event_id
 
@@ -1905,20 +1719,12 @@ class Electron:
         )
         self.history = history
 
-        solid_region = getattr(self.geometry, "solid_region", SOLID_REGION)
-        self.inside = self.current_region == solid_region
+        self.inside = True
         self.dead = False
         self.fate = None
         self.path_length = 0.0
         self.last_step_length = 0.0
         self.last_surface_hit = None
-        # Canonically oriented (solid->vacuum) surface responsible for the
-        # electron's most recent return to vacuum.  This is retained while the
-        # electron flies through vacuum so final-emission metadata refers to the
-        # correct line/sidewall even when no further geometry hit exists.
-        self.last_emission_surface = None
-        self.final_emission_mechanism = None
-        self.barrier_reflection_probability = None
         self.time_fs = float(birth_time_fs)
         self.save_coordinates = bool(save_coordinates)
         self.coordinates = []
@@ -1991,8 +1797,14 @@ class Electron:
             s = self.last_surface_hit.distance
 
         self.path_length += s
+        if self.path_length > 20:
+            self.dead = True
+            self.fate = "too_long_pathlength"
+            self.last_step_length = 0.0
+            return False
+
         self.last_step_length = s
-        if self.save_coordinates or self.history is not None:
+        if self.save_coordinates:
             self.time_fs += _flight_time_fs(s, self.energy)
         self.xyz[0] += self.uvw[0] * s
         self.xyz[1] += self.uvw[1] * s
@@ -2001,82 +1813,6 @@ class Electron:
             self.xyz[:] = self.last_surface_hit.position
         self._record()
         return hit_surface
-
-    def travel_vacuum(self):
-        """Fly ballistically in vacuum to the next specimen interface.
-
-        Returns True when another surface is hit.  False means the ray has no
-        further intersection with the complete geometry and the electron is a
-        *final* emitted electron.  No scattering or energy loss occurs in
-        vacuum.
-        """
-        if self.inside:
-            raise RuntimeError("travel_vacuum() requires an electron in vacuum")
-
-        hit = self.geometry.first_hit(
-            self.xyz, self.uvw, math.inf, self.current_region
-        )
-        self.last_surface_hit = hit
-        if hit is None:
-            self.last_step_length = 0.0
-            return False
-
-        distance = float(hit.distance)
-        self.path_length += distance
-        self.last_step_length = distance
-        if self.save_coordinates or self.history is not None:
-            self.time_fs += _flight_time_fs(distance, self.energy)
-        self.xyz[:] = hit.position
-        self._record()
-        return True
-
-    def enter_from_vacuum(self):
-        """Apply the reciprocal barrier at a vacuum->solid geometry hit.
-
-        Returns ``(transmitted, entry_result)``.  A reflected electron remains
-        in vacuum and may hit another feature; a transmitted electron resumes
-        ordinary solid Monte Carlo transport with E_s = E_vac + U_i.
-        """
-        if self.inside:
-            raise RuntimeError("enter_from_vacuum() requires an electron in vacuum")
-        hit = self.last_surface_hit
-        if hit is None:
-            raise RuntimeError("enter_from_vacuum() requires a preceding vacuum hit")
-
-        outward = tuple(-value for value in hit.normal)
-        entry = sample_incoming_barrier(
-            self.energy, self.sample, self.uvw, outward, self.rng
-        )
-
-        if entry["reflected"]:
-            self.uvw = list(entry["vacuum_direction_out"])
-            self.current_region = hit.region_from
-            self.inside = False
-            self.fate = None
-            # Store this reflected surface as the latest surface from which the
-            # electron is heading into vacuum.  Use canonical solid->vacuum
-            # orientation for downstream hemisphere classification.
-            self.last_emission_surface = SurfaceHit(
-                distance=0.0,
-                position=_vec3(hit.position),
-                normal=outward,
-                surface_id=hit.surface_id,
-                region_from=hit.region_to,
-                region_to=hit.region_from,
-                primitive_id=hit.primitive_id,
-            )
-            self.final_emission_mechanism = "vacuum_barrier_reflection"
-            self.barrier_reflection_probability = float(entry["R"])
-        else:
-            self.energy = float(entry["E_s"])
-            self.uvw = list(entry["solid_direction"])
-            self.current_region = hit.region_to
-            self.inside = True
-            self.fate = None
-
-        self.xyz[:] = hit.position
-        self._record()
-        return (not entry["reflected"]), entry
 
     def _hit_for_direct_escape(self):
         """Construct the plane hit needed by legacy direct ``escape()`` calls."""
@@ -2148,17 +1884,11 @@ class Electron:
             ]
 
         self.inside = False
-        # Crossing one local surface is not necessarily final emission in a
-        # multi-feature scene.  The vacuum-flight loop decides that only after
-        # confirming that no other specimen surface lies ahead.
-        self.fate = None
+        self.fate = "emitted"
         self.current_region = hit.region_to
         self.uvw = outgoing
         self.energy = Ev
         self.xyz[:] = hit.position
-        self.last_emission_surface = hit
-        self.final_emission_mechanism = "transport_escape"
-        self.barrier_reflection_probability = None
         self._record()
         return True
 
@@ -2238,7 +1968,7 @@ class Electron:
         # table the pair happened to be drawn from.  The transport (energy
         # loss, deflection) is unaffected because the tables sum to the total;
         # only the secondary-electron construction changes.
-        if smp.is_metal and self.cfg.se_channel_rule == "mao":
+        if self.cfg.se_channel_rule == "mao":
             q_minus, q_plus = smp.mao_q_boundaries(omega)
             mech = "se" if (q_minus <= q <= q_plus) else "pl"
             if mech != ch:
@@ -2258,13 +1988,7 @@ class Electron:
         self._record()
 
         # --- secondary electron
-        if not smp.is_metal:
-            secondary = self._secondary_from_semiconductor(
-                uvw_before, theta_p, phi_p, omega, q, k, kp, diag,
-                sampled_channel=sampled_channel,
-                parent_energy_before=energy_before,
-            )
-        elif ch == "se":
+        if ch == "se":
             secondary = self._secondary_from_binary_encounter(
                 uvw_before, theta_p, phi_p, omega, q, k, kp, diag,
                 sampled_channel, energy_before,
@@ -2372,47 +2096,6 @@ class Electron:
             sampled_channel=sampled_channel,
             parent_energy_before=(None if parent_energy_before is None
                                   else float(parent_energy_before)),
-            parent_energy_after=float(self.energy),
-            parent_direction_before=_vec3(uvw_before),
-            parent_direction_after=_vec3(self.uvw),
-        )
-
-    def _secondary_from_semiconductor(self, uvw_before, theta_p, phi_p,
-                                      omega, q, k, kp, diag, *,
-                                      sampled_channel,
-                                      parent_energy_before):
-        """Promote one occupied valence electron into the conduction band."""
-        smp = self.sample
-        epsilon_v = smp.sample_semiconductor_target_energy(omega, self.rng)
-        if epsilon_v is None:
-            # A regenerated semiconductor DIIMFP cannot reach this branch:
-            # its omega support already enforces an available valence state.
-            diag["se_below_cbm"] = diag.get("se_below_cbm", 0) + 1
-            return None
-
-        # VB-bottom storage and CBM-referenced transport energy are equivalent:
-        # E_s = epsilon_v + omega
-        # E_CB = omega - E_g - (E_v - epsilon_v).
-        E_se = epsilon_v + omega
-        E_se_cb = E_se - smp.e_cbm
-        if E_se_cb < -1.0e-10:
-            diag["se_below_cbm"] = diag.get("se_below_cbm", 0) + 1
-            return None
-        E_se = max(E_se, smp.e_cbm)
-
-        if self.cfg.semiconductor_se_direction == "isotropic":
-            uvw = _isotropic_direction(self.rng)
-        else:
-            # The optical/JDOS model has no resolved initial crystal momentum.
-            # Its only directional datum is q, so the comparison model launches
-            # the promoted electron along the sampled transfer direction.
-            uvw = self._q_hat(uvw_before, theta_p, phi_p, k, kp)
-
-        return Secondary(
-            E_se, uvw, list(self.xyz), self.generation + 1,
-            mechanism=f"semiconductor_{sampled_channel}",
-            sampled_channel=sampled_channel,
-            parent_energy_before=float(parent_energy_before),
             parent_energy_after=float(self.energy),
             parent_direction_before=_vec3(uvw_before),
             parent_direction_after=_vec3(self.uvw),
@@ -2703,155 +2386,123 @@ def simulate_trajectory(sample: Sample, E0, angle_rad, rng, track=False,
     local_cosine = max(-1.0, min(1.0, -_dot3(vacuum, outward)))
     history_angle = math.acos(local_cosine)
 
-    vacuum_region = getattr(geometry, "vacuum_region", VACUUM_REGION)
-
-    def _finalize_emission(e):
-        """Count an electron only after it has escaped the *entire* scene."""
-        e.fate = "emitted"
-        diag["escapes"] += 1
-        diag["final_escapes"] += 1
-        res.tey += 1
-        if e.is_cascade:
-            res.sey_cascade += 1
-        else:
-            res.bse_cascade += 1
-
-        tol_ev = 1e-9
-        if e.energy <= cfg.bse_cutoff_ev + tol_ev:
-            res.sey_50ev += 1
-        else:
-            res.bse_50ev += 1
-
-        if not cfg.collect_spectra:
-            return
-
-        hit = e.last_emission_surface
-        normal = outward if hit is None else hit.normal
-        res.emissions.append(
-            Emission(
-                energy=float(e.energy),
-                uz=_dot3(e.uvw, normal),
-                is_cascade=e.is_cascade,
-                generation=e.generation,
-                birth_depth=e.birth_depth,
-                electron_id=e.electron_id,
-                parent_id=e.parent_id,
-                root_primary_id=e.root_primary_id,
-                xyz=_vec3(e.xyz),
-                uvw=_vec3(e.uvw),
-                surface_id=(getattr(geometry, "surface_id", "sample")
-                            if hit is None else hit.surface_id),
-                surface_normal=_vec3(normal),
-                region_from=(solid_region if hit is None else hit.region_from),
-                region_to=(vacuum_region if hit is None else hit.region_to),
-                primitive_id=(0 if hit is None else hit.primitive_id),
-                emission_mechanism=(e.final_emission_mechanism
-                                    or "transport_escape"),
-                barrier_reflection_probability=(
-                    e.barrier_reflection_probability
-                ),
-            )
-        )
-
     entry = sample_incoming_barrier(
         float(E0), sample, vacuum, outward, rng
     )
     diag["incoming_barrier_encounters"] += 1
 
+    # A barrier-reflected primary never enters the solid, so it is an emitted
+    # primary/BSE immediately.  This is the narrow specular population that
+    # appears at theta = 2*incidence_angle for a planar tilted sample.
     if entry["reflected"]:
-        # A primary reflected by the first surface is now merely in vacuum.
-        # On structured specimens it can strike another line or the substrate,
-        # so do not count it as emitted until the vacuum ray misses the entire
-        # geometry.
         diag["incoming_barrier_reflections"] += 1
-        uvw0 = list(entry["vacuum_direction_out"])
+        diag["escapes"] += 1
+        res.tey = 1
+        res.bse_cascade = 1
+        if float(E0) < cfg.bse_cutoff_ev:
+            res.sey_50ev = 1
+        else:
+            res.bse_50ev = 1
 
-        recorder = _HistoryRecorder(
-            vacuum, E0, history_angle, launch_position=launch_position,
-            trajectory_id=trajectory_id, geometry=geometry,
-            reference_surface_normal=surface_normal,
-        ) if history else None
-
-        if recorder is not None:
-            primary_id = recorder.register_primary(
-                float(E0), launch_position, vacuum
+        primary_id = int(trajectory_id) if trajectory_id is not None else -1
+        uvw_ref = _vec3(entry["vacuum_direction_out"])
+        if cfg.collect_spectra:
+            res.emissions.append(
+                Emission(
+                    energy=float(E0),
+                    uz=_dot3(uvw_ref, outward),
+                    is_cascade=False,
+                    generation=0,
+                    birth_depth=0.0,
+                    electron_id=primary_id,
+                    parent_id=None,
+                    root_primary_id=primary_id,
+                    xyz=_vec3(launch_position),
+                    uvw=uvw_ref,
+                    surface_id=getattr(geometry, "surface_id", "sample"),
+                    surface_normal=outward,
+                    region_from=getattr(geometry, "vacuum_region", VACUUM_REGION),
+                    region_to=getattr(geometry, "vacuum_region", VACUUM_REGION),
+                    primitive_id=0,
+                    emission_mechanism="incoming_barrier_reflection",
+                    barrier_reflection_probability=float(entry["R"]),
+                )
             )
-            record = recorder._record_for(primary_id)
+
+        if track:
+            # A reflected-at-entry trajectory has no solid free flight. Store
+            # the surface point once so plotting code can still represent it.
+            res.tracks.append([[
+                round(float(launch_position[0]), 3),
+                round(float(launch_position[1]), 3),
+                round(float(launch_position[2]), 3),
+                round(float(E0), 3),
+            ]])
+            res.track_times_fs.append([0.0])
+            res.track_electron_ids.append(primary_id)
+
+        if history:
+            recorder = _HistoryRecorder(
+                vacuum, E0, history_angle, launch_position=launch_position,
+                trajectory_id=trajectory_id, geometry=geometry,
+                reference_surface_normal=surface_normal,
+            )
+            rid = recorder.register_primary(float(E0), launch_position, vacuum)
+            record = recorder._record_for(rid)
             record.surface_encounters += 1
+            record.fate = "emitted"
+            record.final_position = _vec3(launch_position)
+            record.final_energy = float(E0)
+            record.final_direction = uvw_ref
+            record.final_time_fs = 0.0
             recorder._event(
-                electron_id=primary_id,
+                electron_id=rid,
                 kind="incoming_barrier_reflection",
                 position=_vec3(launch_position),
                 energy_before=float(E0),
                 energy_after=float(E0),
                 direction_before=_vec3(vacuum),
-                direction_after=_vec3(uvw0),
+                direction_after=uvw_ref,
                 time_fs=0.0,
                 outcome="reflected_to_vacuum",
                 surface_id=getattr(geometry, "surface_id", "sample"),
                 surface_normal=outward,
-                region_from=vacuum_region,
-                region_to=vacuum_region,
+                region_from=getattr(geometry, "vacuum_region", VACUUM_REGION),
+                region_to=getattr(geometry, "vacuum_region", VACUUM_REGION),
                 primitive_id=0,
                 metadata={
                     "reflection_probability": float(entry["R"]),
                     "E_perp_vac_eV": float(entry["E_perp_vac"]),
                 },
             )
-        elif trajectory_id is not None:
-            primary_id = int(trajectory_id)
-        else:
-            primary_id = -1
+            res.history = recorder.history
+        return res
 
-        primary = Electron(
-            sample, float(E0), launch_position, uvw0,
-            generation=0, is_cascade=False, rng=rng,
-            save_coordinates=track, electron_id=primary_id,
-            parent_id=None, root_primary_id=primary_id,
-            history=recorder, geometry=geometry,
-            current_region=vacuum_region, birth_time_fs=0.0,
-        )
-        primary.last_emission_surface = SurfaceHit(
-            distance=0.0,
-            position=_vec3(launch_position),
-            normal=outward,
-            surface_id=getattr(geometry, "surface_id", "sample"),
-            region_from=solid_region,
-            region_to=vacuum_region,
-            primitive_id=0,
-        )
-        primary.final_emission_mechanism = "incoming_barrier_reflection"
-        primary.barrier_reflection_probability = float(entry["R"])
-        queue = [primary]
+    diag["incoming_barrier_transmissions"] += 1
+    E_s = float(entry["E_s"])
+    uvw0 = list(entry["solid_direction"])
 
+    recorder = _HistoryRecorder(
+        uvw0, E0, history_angle, launch_position=launch_position,
+        trajectory_id=trajectory_id, geometry=geometry,
+        reference_surface_normal=surface_normal,
+    ) if history else None
+    # Keep a lightweight primary association even when full collision history
+    # is disabled.  High-statistics spectrum workflows need per-primary
+    # emission counts for uncertainty estimates, but should not have to retain
+    # every collision record merely to identify the originating trajectory.
+    if recorder is not None:
+        primary_id = recorder.register_primary(E_s, launch_position, uvw0)
+    elif trajectory_id is not None:
+        primary_id = int(trajectory_id)
     else:
-        diag["incoming_barrier_transmissions"] += 1
-        E_s = float(entry["E_s"])
-        uvw0 = list(entry["solid_direction"])
-
-        recorder = _HistoryRecorder(
-            uvw0, E0, history_angle, launch_position=launch_position,
-            trajectory_id=trajectory_id, geometry=geometry,
-            reference_surface_normal=surface_normal,
-        ) if history else None
-
-        # Keep a lightweight primary association even when full collision
-        # history is disabled.
-        if recorder is not None:
-            primary_id = recorder.register_primary(E_s, launch_position, uvw0)
-        elif trajectory_id is not None:
-            primary_id = int(trajectory_id)
-        else:
-            primary_id = -1
-
-        queue = [Electron(
-            sample, E_s, launch_position, uvw0,
-            generation=0, is_cascade=False, rng=rng,
-            save_coordinates=track, electron_id=primary_id,
-            parent_id=None, root_primary_id=primary_id,
-            history=recorder, geometry=geometry,
-            current_region=initial_region, birth_time_fs=0.0,
-        )]
+        primary_id = -1
+    queue = [Electron(sample, E_s, launch_position, uvw0,
+                      generation=0, is_cascade=False, rng=rng,
+                      save_coordinates=track, electron_id=primary_id,
+                      parent_id=None, root_primary_id=primary_id,
+                      history=recorder, geometry=geometry,
+                      current_region=initial_region, birth_time_fs=0.0)]
 
     i = 0
     while i < len(queue):
@@ -2870,38 +2521,6 @@ def simulate_trajectory(sample: Sample, E0, angle_rad, rng, track=False,
                 e.fate = "step_limit"
                 break
 
-            if not e.inside:
-                # Vacuum is collision-free.  Trace a straight ray to the next
-                # exposed surface of the complete scene.  If there is none,
-                # this is the first point at which the electron is truly
-                # emitted/detected.
-                diag["vacuum_flights"] += 1
-                hit_again = e.travel_vacuum()
-                if not hit_again:
-                    _finalize_emission(e)
-                    break
-
-                diag["surface_encounters"] += 1
-                diag["vacuum_surface_hits"] += 1
-                diag["incoming_barrier_encounters"] += 1
-                energy_before_surface = e.energy
-                direction_before_surface = list(e.uvw)
-                transmitted, reentry = e.enter_from_vacuum()
-                if transmitted:
-                    diag["incoming_barrier_transmissions"] += 1
-                    diag["vacuum_reentries"] += 1
-                else:
-                    diag["incoming_barrier_reflections"] += 1
-                    diag["vacuum_barrier_reflections"] += 1
-                if recorder is not None:
-                    recorder.record_vacuum_surface(
-                        e, transmitted, energy_before_surface,
-                        direction_before_surface, reentry,
-                    )
-                # Whether transmitted or reflected, the boundary consumed no
-                # bulk collision.  Continue from the new region/state.
-                continue
-
             hit_surface = e.travel()
             if e.dead:
                 break
@@ -2917,14 +2536,41 @@ def simulate_trajectory(sample: Sample, E0, angle_rad, rng, track=False,
                         direction_before_surface,
                     )
                 if escaped:
-                    # Local solid->vacuum transmission is NOT final emission.
-                    # Continue ballistically through vacuum; a neighbouring
-                    # line or the substrate may recapture the electron.
-                    diag["surface_transmissions_to_vacuum"] += 1
-                    continue
+                    diag["escapes"] += 1
+                    res.tey += 1
+                    if e.is_cascade:
+                        res.sey_cascade += 1
+                    else:
+                        res.bse_cascade += 1
+                    if e.energy < cfg.bse_cutoff_ev:
+                        res.sey_50ev += 1
+                    else:
+                        res.bse_50ev += 1
+                    if cfg.collect_spectra:
+                        hit = e.last_surface_hit
+                        res.emissions.append(
+                            Emission(
+                                energy=e.energy,
+                                uz=_dot3(e.uvw, hit.normal),
+                                is_cascade=e.is_cascade,
+                                generation=e.generation,
+                                birth_depth=e.birth_depth,
+                                electron_id=e.electron_id,
+                                parent_id=e.parent_id,
+                                root_primary_id=e.root_primary_id,
+                                xyz=_vec3(e.xyz),
+                                uvw=_vec3(e.uvw),
+                                surface_id=hit.surface_id,
+                                surface_normal=_vec3(hit.normal),
+                                region_from=hit.region_from,
+                                region_to=hit.region_to,
+                                primitive_id=hit.primitive_id,
+                            )
+                        )
+                    break
                 diag["internal_reflections"] += 1
-                # A step truncated at the surface produced no collision. Draw
-                # a fresh free path instead of forcing one.
+                # KEY FIX: a step truncated at the surface produced no
+                # collision.  Draw a fresh free path instead of forcing one.
                 continue
 
             secondary = e.scatter(diag)
