@@ -64,7 +64,7 @@ def case_payload_v2(*, emissions, incident_energy_ev, incidence_angle_deg,
     else:
         u=np.empty((0,3)); theta=phi=mb=mt=ms=outward=np.empty(0)
 
-    # Match transport exactly: < cutoff is SE, >= cutoff is BSE.
+    # Match the transport's conventional split exactly: < cutoff is SE, >= cutoff is BSE.
     se=E < float(energy_cutoff_ev); bse=~se
     def cnt(mask):
         valid=ids[mask]
@@ -118,19 +118,14 @@ def save_case_v2(path, **kwargs):
     np.savez_compressed(path,**case_payload_v2(**kwargs)); return path
 
 
-def joint_sampler_filenames(material):
-    """Return material-aware filenames for the two joint sampler files."""
-    token=''.join(ch for ch in str(material) if ch.isalnum() or ch in ('_','-'))
-    if not token:
-        raise ValueError('material must contain at least one filename-safe character')
-    return {
-        'SE':f'SEJointFromPlaneSampler_uncoated{token}FPA.npz',
-        'BSE':f'BSEJointFromPlaneSampler_uncoated{token}FPA.npz',
-    }
+def write_joint_angle_samplers(case_paths, output_dir, material=None):
+    """Aggregate v2 per-energy cases into RFA-ready BSE/SE joint NPZ files.
 
-
-def write_joint_angle_samplers(case_paths, output_dir, *, material='Cu'):
-    """Aggregate v2 per-energy cases into RFA-ready BSE/SE joint NPZ files."""
+    ``material`` names the output files (``SEJointFromPlaneSampler_<material>.npz``).
+    Default: the material recorded in the case metadata; the historical
+    ``uncoatedCuFPA`` suffix is used only if neither is available.
+    rfa_model finds the files by the ``SEJointFromPlaneSampler*`` prefix, so
+    the suffix is cosmetic but should not say Cu for a Si library."""
     output_dir=Path(output_dir); output_dir.mkdir(parents=True,exist_ok=True)
     accum={k:{'Einc':[],'Eout':[],'theta':[],'phi':[],'mb':[],'mt':[],'ms':[]} for k in ('SE','BSE')}
     for p in sorted(map(Path,case_paths)):
@@ -144,7 +139,16 @@ def write_joint_angle_samplers(case_paths, output_dir, *, material='Cu'):
                 a['Einc'].append(np.full(n,Ei)); a['Eout'].append(z[f'{prefix}_energy_ev'])
                 a['theta'].append(z[f'{prefix}_theta_deg']); a['phi'].append(z[f'{prefix}_phi_deg'])
                 a['mb'].append(z[f'{prefix}_mu_beam_back']); a['mt'].append(z[f'{prefix}_mu_toward_normal']); a['ms'].append(z[f'{prefix}_mu_side'])
-    names=joint_sampler_filenames(material)
+    if material is None:
+        for p in sorted(map(Path,case_paths)):
+            with np.load(p,allow_pickle=False) as z:
+                if 'metadata_json' in z.files:
+                    material=json.loads(str(z['metadata_json'])).get('material')
+            break
+    tag=str(material) if material else 'uncoatedCuFPA'
+    names={
+      'SE':f'SEJointFromPlaneSampler_{tag}.npz',
+      'BSE':f'BSEJointFromPlaneSampler_{tag}.npz'}
     result={}
     for kind,a in accum.items():
         cat=lambda k: np.concatenate(a[k]) if a[k] else np.empty(0)
